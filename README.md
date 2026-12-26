@@ -16,8 +16,8 @@ The repo is a private git repository cloned to `~/.claude-memory-sync` on every 
 If machines were used separately for months, each has its own version of every project's memory. memsync does **not** guess. The one-time reconciliation is three explicit steps:
 
 1. `memsync import --all` on every machine. Snapshots each machine's memory into `staging/<key>/<host>/`. Lossless, cannot conflict, stamps every file with the time it was last written.
-2. `memsync reconcile <key>` (or `--all`) on any machine. A mechanical pass collapses identical files; then Claude (`claude -p`, your subscription) proposes decisions per file: keep, merge, supersede, drop, or needs-review. Every drop must quote the newer evidence. The result is a report plus a proposed tree; nothing goes live.
-3. Read `reconcile/<key>/REPORT.md`, edit `reconcile/<key>/proposed/` if you disagree, then `memsync reconcile <key> --apply`.
+2. `memsync reconcile <key>` (or `--all`) on any machine. A mechanical pass collapses identical files; then Claude (`claude -p`, your subscription) proposes decisions per file: keep, merge, supersede, drop, or needs-review. Every drop must quote the newer evidence. A large project is split over several calls, with files that share a topic word kept in the same call so they still get compared. A decision that does not hold up — a file claimed twice, a merge with no content, a drop with nothing quoted — is repaired to the safest reading and reported as a warning rather than throwing the answer away; files no decision covered are kept unchanged. The result is a report plus a proposed tree; nothing goes live.
+3. Read `reconcile/<key>/REPORT.md`, edit `reconcile/<key>/proposed/` if you disagree, then `memsync reconcile <key> --apply`. Warnings block `--all --apply`, so anything that was repaired waits for you.
 
 After that, `memsync adopt --all` switches Claude to the shared directories and hooks keep everything in sync.
 

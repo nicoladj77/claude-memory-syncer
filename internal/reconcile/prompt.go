@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"memsync/internal/memfiles"
 )
 
 // Schema constrains the model's answer.
@@ -32,12 +34,21 @@ const Schema = `{
 
 // BuildPrompt renders the consolidation instructions plus every candidate.
 func BuildPrompt(key string, cands []Candidate, indexes map[string][]byte) string {
+	return BuildChunkPrompt(key, cands, indexes, 1, 1)
+}
+
+// BuildChunkPrompt renders the prompt for one part of a set that is being
+// consolidated in several calls. part and total are 1 and 1 for a single call.
+func BuildChunkPrompt(key string, cands []Candidate, indexes map[string][]byte, part, total int) string {
 	global := key == GlobalKey
 	var b strings.Builder
 	if global {
 		b.WriteString(globalIntro)
 	} else {
 		b.WriteString(projectIntro)
+	}
+	if total > 1 {
+		fmt.Fprintf(&b, chunkIntro, part, total)
 	}
 	b.WriteString(rules)
 	if !global {
@@ -52,19 +63,45 @@ func BuildPrompt(key string, cands []Candidate, indexes map[string][]byte) strin
 		hosts := append([]string{c.Host}, c.AlsoOn...)
 		fmt.Fprintf(&b, "### FILE: %s\nhosts: %s\ntime: %s\n```\n%s\n```\n\n", c.Name, strings.Join(hosts, ", "), t, strings.TrimRight(string(c.Content), "\n"))
 	}
-	if len(indexes) > 0 {
+	hosts := make([]string, 0, len(indexes))
+	for h := range indexes {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	var idx []string
+	for _, h := range hosts {
+		lines := strings.TrimRight(string(indexes[h]), "\n")
+		if total > 1 {
+			lines = indexLinesFor(indexes[h], cands)
+		}
+		if lines == "" {
+			continue
+		}
+		idx = append(idx, fmt.Sprintf("### INDEX host=%s\n```\n%s\n```\n", h, lines))
+	}
+	if len(idx) > 0 {
 		b.WriteString("# OLD INDEXES (context only; their one-line hooks may carry detail the files lack)\n\n")
-		hosts := make([]string, 0, len(indexes))
-		for h := range indexes {
-			hosts = append(hosts, h)
-		}
-		sort.Strings(hosts)
-		for _, h := range hosts {
-			fmt.Fprintf(&b, "### INDEX host=%s\n```\n%s\n```\n\n", h, strings.TrimRight(string(indexes[h]), "\n"))
-		}
+		b.WriteString(strings.Join(idx, "\n"))
+		b.WriteString("\n")
 	}
 	b.WriteString("Respond with JSON only, matching the schema.\n")
 	return b.String()
+}
+
+// indexLinesFor keeps the index lines that point at files in this part.
+func indexLinesFor(index []byte, cands []Candidate) string {
+	inPart := map[string]bool{}
+	for _, c := range cands {
+		inPart[c.Name] = true
+		inPart[c.OrigName] = true
+	}
+	var out []string
+	for _, e := range memfiles.ParseIndex(index) {
+		if e.Target != "" && inPart[e.Target] {
+			out = append(out, e.Raw)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 const projectIntro = `You are consolidating Claude Code auto-memory files for one project. The same project was used on several machines that did not share memory, so the files below come from different hosts and may duplicate, overlap, contradict, or be out of date relative to each other. Each file is one remembered fact with YAML frontmatter (name, description, type, and timestamps). The "time" shown is the best-known date the fact was last written. Later dates reflect newer knowledge.
@@ -74,6 +111,10 @@ Produce a consolidated set that a future Claude session should load. Every input
 `
 
 const globalIntro = `You are consolidating the user-level instruction files for Claude Code (CLAUDE.md and rules/*.md) from several machines that did not share them. Files with the same path from different hosts are variants of the same file. Produce one coherent set. Every input file must appear in exactly one decision.
+
+`
+
+const chunkIntro = `This is part %d of %d. The set was split because it is large; the other parts are being consolidated by their own calls. Only the files listed below are in scope. Files that could describe the same fact were put in the same part, so treat anything you cannot see as unrelated: decide about the listed files only, and never name a file that is not listed.
 
 `
 

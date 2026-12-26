@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,21 +158,169 @@ func TestRunWithStubAndApply(t *testing.T) {
 	}
 }
 
-func TestValidationRejects(t *testing.T) {
+func TestValidationRepairs(t *testing.T) {
 	cfg := setup(t)
 	bad := &stubRunner{answer: Proposal{Decisions: []Decision{
 		{Action: "keep", Sources: []string{"dup.md"}, Reason: "x"},
 		{Action: "merge", Sources: []string{"use-pnpm.md", "nope.md"}, Reason: "x"},
 		{Action: "drop", Sources: []string{"pending-auth.md"}, Reason: "no evidence"},
 	}}}
-	_, err := Run(cfg, "github.com/o/r", Options{Runner: bad})
-	if err == nil {
-		t.Fatal("expected rejection")
+	rep, err := Run(cfg, "github.com/o/r", Options{Runner: bad})
+	if err != nil {
+		t.Fatalf("a repairable proposal was rejected: %v", err)
 	}
-	for _, s := range []string{"unknown source", "not covered", "must quote"} {
-		if !strings.Contains(err.Error(), s) {
-			t.Errorf("error missing %q: %v", s, err)
+	if len(rep.Outputs) != len(rep.Candidates) {
+		t.Errorf("%d outputs for %d candidates; nothing should have been lost", len(rep.Outputs), len(rep.Candidates))
+	}
+	joined := strings.Join(rep.Warnings, "\n")
+	for _, want := range []string{"unknown source", "merge without content", "drop without", "not covered by any decision"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings missing %q:\n%s", want, joined)
 		}
+	}
+	if _, err := Apply(cfg, "github.com/o/r"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.LiveDir("github.com/o/r"), "pending-auth.md")); err != nil {
+		t.Error("a drop with no evidence removed the file anyway")
+	}
+}
+
+// The failure from the field: one file claimed by an early needs-review and
+// again by a late keep, in an answer far too long for the model to track.
+func TestSourceClaimedTwice(t *testing.T) {
+	cfg := setup(t)
+	stub := &stubRunner{answer: Proposal{Decisions: []Decision{
+		{Action: "needs-review", Sources: []string{"db-choice-a.md", "db-choice-b.md"}, Reason: "5 days apart"},
+		{Action: "keep", Sources: []string{"db-choice-a.md"}, Reason: "current"},
+	}}}
+	rep, err := Run(cfg, "github.com/o/r", Options{Runner: stub})
+	if err != nil {
+		t.Fatalf("a doubly claimed source was rejected: %v", err)
+	}
+	n := 0
+	for _, o := range rep.Outputs {
+		if o.Name != "db-choice-a.md" {
+			continue
+		}
+		n++
+		if o.Action != "needs-review" {
+			t.Errorf("the safer claim should decide it, got %q", o.Action)
+		}
+	}
+	if n != 1 {
+		t.Errorf("db-choice-a.md written %d times, want once", n)
+	}
+	found := false
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "decision 1 (needs-review)") && strings.Contains(w, "decision 2 (keep)") && strings.Contains(w, "db-choice-a.md") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no warning naming both decisions:\n%s", strings.Join(rep.Warnings, "\n"))
+	}
+}
+
+// partRunner answers each part with a keep for exactly the files it was shown.
+type partRunner struct {
+	parts   [][]string
+	prompts []string
+}
+
+func (p *partRunner) Run(prompt, schema string) ([]byte, error) {
+	var files []string
+	for _, l := range strings.Split(prompt, "\n") {
+		if strings.HasPrefix(l, "### FILE: ") {
+			files = append(files, strings.TrimPrefix(l, "### FILE: "))
+		}
+	}
+	p.parts = append(p.parts, files)
+	p.prompts = append(p.prompts, prompt)
+	ans := Proposal{Index: "# Memory index\n"}
+	for _, f := range files {
+		ans.Decisions = append(ans.Decisions, Decision{Action: "keep", Sources: []string{f}, Reason: "unique"})
+		ans.Index += "- [" + strings.TrimSuffix(f, ".md") + "](" + f + ") — hook\n"
+	}
+	return json.Marshal(ans)
+}
+
+func TestChunkedRun(t *testing.T) {
+	cfg := setup(t)
+	r := &partRunner{}
+	rep, err := Run(cfg, "github.com/o/r", Options{Runner: r, MaxChunkFiles: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.parts) != 3 || rep.Chunks != 3 {
+		t.Fatalf("%d model calls, report says %d", len(r.parts), rep.Chunks)
+	}
+	seen := map[string]int{}
+	for _, part := range r.parts {
+		for _, f := range part {
+			seen[f]++
+		}
+	}
+	for _, c := range rep.Candidates {
+		if seen[c.Name] != 1 {
+			t.Errorf("%s shown to the model %d times", c.Name, seen[c.Name])
+		}
+	}
+	if len(rep.Outputs) != len(rep.Candidates) {
+		t.Errorf("%d outputs for %d candidates", len(rep.Outputs), len(rep.Candidates))
+	}
+	if len(rep.Warnings) != 0 {
+		t.Errorf("a clean chunked run should not warn: %v", rep.Warnings)
+	}
+	if n := strings.Count(string(rep.Index), "# Memory index"); n != 1 {
+		t.Errorf("%d index headers:\n%s", n, rep.Index)
+	}
+	if !strings.Contains(r.prompts[0], "This is part 1 of 3") {
+		t.Error("the prompt does not say which part it is")
+	}
+	withIndexLine := 0
+	for _, p := range r.prompts {
+		if strings.Contains(p, "- [pending-auth](pending-auth.md)") {
+			withIndexLine++
+		}
+	}
+	if withIndexLine != 1 {
+		t.Errorf("the old index line appears in %d parts; it belongs only to the part holding the file", withIndexLine)
+	}
+}
+
+func TestChunkKeepsRelatedFilesTogether(t *testing.T) {
+	mk := func(name string) Candidate { return Candidate{Name: name, Content: make([]byte, 10)} }
+	parts := chunk([]Candidate{
+		mk("vapi-a.md"), mk("vapi-b.md"), mk("vapi-c.md"),
+		mk("whatsapp-a.md"), mk("whatsapp-b.md"), mk("zeta.md"),
+	}, 3, 0)
+	var got []string
+	for _, p := range parts {
+		var names []string
+		for _, c := range p {
+			names = append(names, c.Name)
+		}
+		got = append(got, strings.Join(names, " "))
+	}
+	want := []string{"vapi-a.md vapi-b.md vapi-c.md", "whatsapp-a.md whatsapp-b.md zeta.md"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("parts %v want %v", got, want)
+	}
+	// a topic bigger than one part is sliced rather than allowed to overflow
+	var big []Candidate
+	for i := 0; i < 7; i++ {
+		big = append(big, mk(fmt.Sprintf("vapi-%d.md", i)))
+	}
+	n := 0
+	for _, p := range chunk(big, 3, 0) {
+		if len(p) > 3 {
+			t.Errorf("part of %d files exceeds the cap", len(p))
+		}
+		n += len(p)
+	}
+	if n != len(big) {
+		t.Errorf("%d of %d files made it into a part", n, len(big))
 	}
 }
 

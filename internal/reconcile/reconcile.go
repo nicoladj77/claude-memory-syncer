@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -71,13 +72,16 @@ type Report struct {
 	Outputs    []Output
 	Warnings   []string
 	UsedLLM    bool
+	Chunks     int // model calls the candidates were split over
 	Index      []byte
 }
 
 // Options control a run.
 type Options struct {
-	NoLLM  bool
-	Runner Runner
+	NoLLM         bool
+	Runner        Runner
+	MaxChunkFiles int // files per model call; 0 uses the default
+	MaxChunkBytes int // candidate bytes per model call; 0 uses the default
 }
 
 // Runner executes the model call. Implemented by ClaudeRunner; tests stub it.
@@ -257,14 +261,34 @@ func Run(cfg *config.Config, key string, opts Options) (*Report, error) {
 			opts.Runner = &ClaudeRunner{Model: cfg.Model}
 		}
 		rep.UsedLLM = true
-		prompt := BuildPrompt(key, cands, indexes)
-		raw, err := opts.Runner.Run(prompt, Schema)
-		if err != nil {
-			return nil, fmt.Errorf("model call: %w", err)
+		parts := chunk(cands, opts.MaxChunkFiles, opts.MaxChunkBytes)
+		rep.Chunks = len(parts)
+		if len(parts) > 1 {
+			logx.Infof("%d files: consolidating in %d parts", len(cands), len(parts))
 		}
-		if err := json.Unmarshal(raw, &rep.Proposal); err != nil {
-			return nil, fmt.Errorf("model returned invalid JSON: %w", err)
+		var idx []string
+		var firstErr error
+		failed := 0
+		for i, part := range parts {
+			p, err := runPart(opts.Runner, key, part, indexes, i+1, len(parts))
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				failed++
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("part %d of %d failed (%v); its %d files were kept unchanged", i+1, len(parts), err, len(part)))
+				logx.Warnf("part %d of %d failed: %v", i+1, len(parts), err)
+				continue
+			}
+			rep.Proposal.Decisions = append(rep.Proposal.Decisions, p.Decisions...)
+			if t := strings.TrimSpace(p.Index); t != "" {
+				idx = append(idx, t)
+			}
 		}
+		if failed == len(parts) {
+			return nil, firstErr
+		}
+		rep.Proposal.Index = combineIndexes(idx)
 	}
 	if err := materialize(rep, key == GlobalKey); err != nil {
 		return nil, err
@@ -275,60 +299,155 @@ func Run(cfg *config.Config, key string, opts Options) (*Report, error) {
 	return rep, nil
 }
 
-// materialize validates decisions and builds the output file set and index.
+// runPart asks the model about one part of the candidate set.
+func runPart(r Runner, key string, cands []Candidate, indexes map[string][]byte, part, total int) (Proposal, error) {
+	var p Proposal
+	if total > 1 {
+		logx.Infof("part %d/%d: %d files", part, total, len(cands))
+	}
+	raw, err := r.Run(BuildChunkPrompt(key, cands, indexes, part, total), Schema)
+	if err != nil {
+		return p, fmt.Errorf("model call: %w", err)
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return p, fmt.Errorf("model returned invalid JSON: %w", err)
+	}
+	return p, nil
+}
+
+// combineIndexes joins the index each part returned. Beyond the first part
+// only the link lines are kept, so the result has one header.
+func combineIndexes(parts []string) string {
+	if len(parts) < 2 {
+		return strings.Join(parts, "")
+	}
+	lines := []string{"# Memory index", ""}
+	for _, p := range parts {
+		for _, e := range memfiles.ParseIndex([]byte(p)) {
+			if e.Target != "" {
+				lines = append(lines, e.Raw)
+			}
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// decisionRank orders competing claims on one source from the most preserving
+// to the most destructive. When two decisions claim the same file the safer
+// claim wins, so a bookkeeping slip can never silently discard a memory.
+var decisionRank = map[string]int{"needs-review": 0, "keep": 1, "merge": 2, "supersede": 3, "drop": 4}
+
+func rankOf(action string) int {
+	r, ok := decisionRank[action]
+	if !ok {
+		return decisionRank["needs-review"]
+	}
+	return r
+}
+
+func decisionTag(i int, d Decision) string {
+	return fmt.Sprintf("decision %d (%s)", i+1, d.Action)
+}
+
+// resolveOwners picks one decision per source. A source claimed twice is not
+// an error: the safer of the two claims takes it and the clash is reported.
+func resolveOwners(rep *Report, known map[string]Candidate) (map[string]int, []string) {
+	owner := map[string]int{}
+	var notes []string
+	for i, d := range rep.Proposal.Decisions {
+		for _, s := range d.Sources {
+			if _, ok := known[s]; !ok {
+				continue
+			}
+			j, taken := owner[s]
+			if !taken {
+				owner[s] = i
+				continue
+			}
+			win := j
+			if rankOf(d.Action) < rankOf(rep.Proposal.Decisions[j].Action) {
+				win = i
+			}
+			owner[s] = win
+			notes = append(notes, fmt.Sprintf("%s and %s both claimed %q; %s decides it",
+				decisionTag(j, rep.Proposal.Decisions[j]), decisionTag(i, d), s, decisionTag(win, rep.Proposal.Decisions[win])))
+		}
+	}
+	return owner, notes
+}
+
+// materialize turns the decisions into the output file set and index. A
+// malformed decision is repaired rather than rejected — downgraded to the
+// safest action that still fits, and reported as a warning — so one slip in a
+// long answer cannot throw away the whole consolidation. Warnings block
+// --apply, so every repair still gets a human look.
 func materialize(rep *Report, global bool) error {
 	byName := map[string]Candidate{}
 	for _, c := range rep.Candidates {
 		byName[c.Name] = c
 	}
-	seen := map[string]string{}
+	warn := func(format string, a ...any) {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf(format, a...))
+	}
+	owner, clashes := resolveOwners(rep, byName)
+	rep.Warnings = append(rep.Warnings, clashes...)
+
+	seen := map[string]bool{}
 	outNames := map[string]bool{}
-	var errs []string
 	addOut := func(o Output) {
-		if outNames[o.Name] {
-			errs = append(errs, fmt.Sprintf("output %q produced twice", o.Name))
-			return
+		fallback := o.Name
+		if len(o.From) > 0 {
+			fallback = o.From[0]
 		}
-		if !global && (strings.Contains(o.Name, "/") || !strings.HasSuffix(o.Name, ".md") || o.Name == "MEMORY.md") {
-			errs = append(errs, fmt.Sprintf("invalid output name %q", o.Name))
-			return
+		if n := cleanName(o.Name, fallback, global); n != o.Name {
+			warn("output name %q is not usable here; written as %s", o.Name, n)
+			o.Name = n
+		}
+		if outNames[o.Name] {
+			n := freeName(o.Name, outNames)
+			warn("%s was produced twice; the second copy is %s", o.Name, n)
+			o.Name = n
 		}
 		if memfiles.HasConflictMarkers(o.Content) {
-			errs = append(errs, fmt.Sprintf("output %q contains conflict markers", o.Name))
-			return
+			warn("%s still contains conflict markers; fix it before applying", o.Name)
 		}
 		outNames[o.Name] = true
 		rep.Outputs = append(rep.Outputs, o)
 	}
 
-	for i, d := range rep.Proposal.Decisions {
-		tag := fmt.Sprintf("decision %d (%s)", i+1, d.Action)
-		if !validActions[d.Action] {
-			errs = append(errs, tag+": unknown action")
-			continue
-		}
-		if len(d.Sources) == 0 {
-			errs = append(errs, tag+": no sources")
-			continue
+	var kept []Decision
+	for i := range rep.Proposal.Decisions {
+		d := rep.Proposal.Decisions[i]
+		tag := decisionTag(i, d)
+		action := d.Action
+		if !validActions[action] {
+			warn("%s: unknown action, treated as needs-review", tag)
+			action = "needs-review"
 		}
 		var srcs []Candidate
-		bad := false
+		var names []string
+		lostAll := len(d.Sources) > 0
 		for _, s := range d.Sources {
 			c, ok := byName[s]
 			if !ok {
-				errs = append(errs, fmt.Sprintf("%s: unknown source %q", tag, s))
-				bad = true
+				warn("%s: dropped unknown source %q", tag, s)
 				continue
 			}
-			if prev, dup := seen[s]; dup {
-				errs = append(errs, fmt.Sprintf("%s: source %q already used by %s", tag, s, prev))
-				bad = true
-				continue
+			if owner[s] != i {
+				continue // already reported by resolveOwners
 			}
-			seen[s] = tag
+			if seen[s] {
+				continue // repeated inside this decision
+			}
+			seen[s] = true
+			lostAll = false
 			srcs = append(srcs, c)
+			names = append(names, s)
 		}
-		if bad {
+		if len(srcs) == 0 {
+			if !lostAll {
+				warn("%s: no usable sources; skipped", tag)
+			}
 			continue
 		}
 		newest := srcs[0]
@@ -337,60 +456,89 @@ func materialize(rep *Report, global bool) error {
 				newest = c
 			}
 		}
-		switch d.Action {
-		case "keep":
-			for _, c := range srcs {
-				addOut(Output{Name: c.Name, Content: c.Content, From: []string{c.Name}, Action: "keep"})
-			}
-		case "needs-review":
-			for _, c := range srcs {
-				addOut(Output{Name: c.Name, Content: c.Content, From: []string{c.Name}, Action: "needs-review"})
-			}
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("needs review: %s — %s", strings.Join(d.Sources, ", "), d.Reason))
+
+		switch action {
 		case "merge":
-			if strings.TrimSpace(d.Content) == "" {
-				errs = append(errs, tag+": merge without content")
-				continue
+			switch {
+			case strings.TrimSpace(d.Content) == "":
+				warn("%s: merge without content; its sources are kept for review", tag)
+				action = "needs-review"
+			case memfiles.HasConflictMarkers([]byte(d.Content)):
+				warn("%s: merged content has conflict markers; its sources are kept for review", tag)
+				action = "needs-review"
+			case len(names) < len(d.Sources):
+				warn("%s: merged file %s no longer covers every source it was written from; check it", tag, mergeName(d, newest))
 			}
-			name := d.OutputName
-			if name == "" {
-				name = newest.Name
+		case "supersede":
+			win := d.OutputName
+			if win == "" {
+				win = newestOf(d.Sources, byName)
 			}
+			switch {
+			case !contains(names, win):
+				warn("%s: the file it keeps (%s) is decided elsewhere; its sources are kept for review", tag, win)
+				action = "needs-review"
+			case len(srcs) < 2:
+				warn("%s: supersede needs two sources; %s is kept unchanged", tag, srcs[0].Name)
+				action = "keep"
+			}
+		case "drop":
+			if strings.TrimSpace(d.Evidence) == "" {
+				warn("%s: drop without the newer evidence quoted; its sources are kept for review", tag)
+				action = "needs-review"
+			}
+		}
+
+		switch action {
+		case "keep", "needs-review":
+			for _, c := range srcs {
+				addOut(Output{Name: c.Name, Content: c.Content, From: []string{c.Name}, Action: action})
+			}
+			if action == "needs-review" {
+				warn("needs review: %s — %s", strings.Join(names, ", "), d.Reason)
+			}
+		case "merge":
+			name := mergeName(d, newest)
 			content := []byte(d.Content)
 			if !strings.HasSuffix(d.Content, "\n") {
 				content = append(content, '\n')
 			}
 			if !global {
 				if _, _, ok := memfiles.SplitFrontmatter(content); !ok {
-					rep.Warnings = append(rep.Warnings, fmt.Sprintf("merged file %s has no frontmatter", name))
+					warn("merged file %s has no frontmatter", name)
 				}
 			}
-			addOut(Output{Name: name, Content: content, From: d.Sources, Action: "merge"})
+			addOut(Output{Name: name, Content: content, From: names, Action: "merge"})
 		case "supersede":
-			if len(srcs) < 2 {
-				errs = append(errs, tag+": needs at least two sources")
-				continue
-			}
 			winner := newest
 			if d.OutputName != "" {
 				if c, ok := byName[d.OutputName]; ok {
 					winner = c
 				}
 			}
-			addOut(Output{Name: winner.Name, Content: winner.Content, From: d.Sources, Action: "supersede"})
+			addOut(Output{Name: winner.Name, Content: winner.Content, From: names, Action: "supersede"})
 		case "drop":
-			if strings.TrimSpace(d.Evidence) == "" {
-				errs = append(errs, tag+": drop must quote the newer evidence")
-			}
+			// the sources are consumed and nothing is written
 		}
+		d.Action = action
+		d.Sources = names
+		kept = append(kept, d)
 	}
+
+	// Anything the model forgot stays as it is: over-keeping is recoverable,
+	// losing a memory is not.
 	for _, c := range rep.Candidates {
-		if _, ok := seen[c.Name]; !ok {
-			errs = append(errs, fmt.Sprintf("candidate %q was not covered by any decision", c.Name))
+		if seen[c.Name] {
+			continue
 		}
+		warn("%s was not covered by any decision; kept unchanged", c.Name)
+		seen[c.Name] = true
+		addOut(Output{Name: c.Name, Content: c.Content, From: []string{c.Name}, Action: "keep"})
+		kept = append(kept, Decision{Action: "keep", Sources: []string{c.Name}, Reason: "not covered by the model's answer; kept unchanged"})
 	}
-	if len(errs) > 0 {
-		return errors.New("proposal rejected:\n  " + strings.Join(errs, "\n  "))
+	rep.Proposal.Decisions = kept
+	if len(rep.Outputs) == 0 && len(rep.Candidates) > 0 {
+		return errors.New("proposal produced no files")
 	}
 	sort.SliceStable(rep.Outputs, func(i, j int) bool { return rep.Outputs[i].Name < rep.Outputs[j].Name })
 
@@ -398,6 +546,67 @@ func materialize(rep *Report, global bool) error {
 		rep.Index = buildIndex(rep)
 	}
 	return nil
+}
+
+// mergeName is the file a merge writes to: its output_name, or the newest source.
+func mergeName(d Decision, newest Candidate) string {
+	if d.OutputName != "" {
+		return d.OutputName
+	}
+	return newest.Name
+}
+
+// newestOf returns the newest known name among sources.
+func newestOf(sources []string, byName map[string]Candidate) string {
+	best := ""
+	for _, s := range sources {
+		c, ok := byName[s]
+		if !ok {
+			continue
+		}
+		if best == "" || c.Time.After(byName[best].Time) {
+			best = s
+		}
+	}
+	return best
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanName forces an output name back into the shape the tree allows,
+// falling back to the source name when nothing usable is left.
+func cleanName(name, fallback string, global bool) string {
+	n := strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	if !global {
+		n = path.Base(n)
+	}
+	n = strings.TrimPrefix(n, "/")
+	if !strings.HasSuffix(strings.ToLower(n), ".md") {
+		n += ".md"
+	}
+	if n == ".md" || n == "MEMORY.md" || strings.Contains(n, "..") || (!global && strings.Contains(n, "/")) {
+		return fallback
+	}
+	return n
+}
+
+// freeName derives an unused name for a duplicated output.
+func freeName(name string, taken map[string]bool) string {
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 2; ; i++ {
+		c := fmt.Sprintf("%s.dup%d%s", stem, i, ext)
+		if !taken[c] {
+			return c
+		}
+	}
 }
 
 // buildIndex uses the model's index where valid and fills in gaps.
@@ -467,6 +676,9 @@ func RenderReport(rep *Report) string {
 	fmt.Fprintf(&b, "# Reconcile report: %s\n\n", rep.Key)
 	fmt.Fprintf(&b, "Generated %s. Sources: %s. Model pass: %v.\n\n", time.Now().UTC().Format(time.RFC3339), strings.Join(rep.Hosts, ", "), rep.UsedLLM)
 	fmt.Fprintf(&b, "Inputs: %d candidate files after the mechanical pass. Outputs: %d files.\n\n", len(rep.Candidates), len(rep.Outputs))
+	if rep.Chunks > 1 {
+		fmt.Fprintf(&b, "The set was large, so it was consolidated in %d parts; files that could describe the same fact were put in the same part.\n\n", rep.Chunks)
+	}
 	if len(rep.Warnings) > 0 {
 		b.WriteString("## Needs your attention\n\n")
 		for _, w := range rep.Warnings {

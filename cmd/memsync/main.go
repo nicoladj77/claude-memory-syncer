@@ -198,6 +198,9 @@ func cmdImport(args []string) error {
 	return finish(cfg, "import on "+cfg.Host, *noPush)
 }
 
+// maxPrintedWarnings caps the per-key warning list on stdout; the report has all of them.
+const maxPrintedWarnings = 10
+
 func cmdReconcile(args []string) error {
 	fs := flag.NewFlagSet("reconcile", flag.ExitOnError)
 	all := fs.Bool("all", false, "reconcile every staged project (not global)")
@@ -227,6 +230,7 @@ func cmdReconcile(args []string) error {
 	} else {
 		return errors.New("usage: memsync reconcile <key> | global | --all [--apply] [--no-llm]")
 	}
+	var failures []string
 	for _, k := range keys {
 		if strings.HasPrefix(k, importer.UnresolvedPrefix) {
 			logx.Warnf("skipping %s: rename it to a real key first (git mv staging/%s staging/<host/owner/repo>)", k, k)
@@ -234,16 +238,24 @@ func cmdReconcile(args []string) error {
 		}
 		if *apply && reconcile.HasProposal(cfg, k) {
 			if _, err := reconcile.Apply(cfg, k); err != nil {
-				return err
+				logx.Warnf("%s: %v", k, err)
+				failures = append(failures, k)
 			}
 			continue
 		}
 		rep, err := reconcile.Run(cfg, k, reconcile.Options{NoLLM: *noLLM})
 		if err != nil {
-			return fmt.Errorf("%s: %w", k, err)
+			// One key failing must not cost the others their run.
+			logx.Warnf("%s: %v", k, err)
+			failures = append(failures, k)
+			continue
 		}
 		fmt.Printf("\n%s: %d inputs -> %d outputs, %d warnings. Report: %s\n", k, len(rep.Candidates), len(rep.Outputs), len(rep.Warnings), filepath.Join(cfg.ReconcileDir(k), "REPORT.md"))
-		for _, w := range rep.Warnings {
+		for i, w := range rep.Warnings {
+			if i == maxPrintedWarnings {
+				fmt.Printf("  ! ...and %d more, all in the report\n", len(rep.Warnings)-i)
+				break
+			}
 			fmt.Printf("  ! %s\n", w)
 		}
 		if *apply {
@@ -252,11 +264,18 @@ func cmdReconcile(args []string) error {
 				continue
 			}
 			if _, err := reconcile.Apply(cfg, k); err != nil {
-				return err
+				logx.Warnf("%s: %v", k, err)
+				failures = append(failures, k)
 			}
 		}
 	}
-	return finish(cfg, "reconcile on "+cfg.Host, *noPush)
+	if err := finish(cfg, "reconcile on "+cfg.Host, *noPush); err != nil {
+		return err
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%d of %d keys failed: %s", len(failures), len(keys), strings.Join(failures, ", "))
+	}
+	return nil
 }
 
 func cmdAdopt(args []string) error {
